@@ -48,12 +48,12 @@ func DirectDualStack(ipv4, ipv6 net.IP, timeout time.Duration) *direct {
 
 // DialContext dials the address using the configured dialer.
 func (d *direct) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return d.dialer.DialContext(ctx, d.forceFamily(network), addr)
+	return d.dialer.DialContext(ctx, d.Network(network), addr)
 }
 
 // ListenPacket creates a packet connection for QUIC/UDP using the configured listener.
 func (d *direct) ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error) {
-	network = d.forceFamily(network)
+	network = d.Network(network)
 	return d.listener.ListenPacket(ctx, network, d.listenAddr(network, addr))
 }
 
@@ -62,8 +62,8 @@ func (d *direct) SupportHTTP3() bool {
 	return true
 }
 
-// forceFamily overrides the network to match the bound IP family.
-func (d *direct) forceFamily(network string) string {
+// Network narrows the network to the bound IP family.
+func (d *direct) Network(network string) string {
 	if d.family == "" {
 		return network
 	}

@@ -279,12 +279,14 @@ func (rt *RoundTripper) dialTLSContext(ctx context.Context, network, addr string
 }
 
 func (rt *RoundTripper) dialQuic(ctx context.Context, addr string, tlscfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
-	udpaddr, err := net.ResolveUDPAddr("udp", addr)
+	// Resolve in the bound family, or an IPv6-bound socket may get an A record it can't send to.
+	network := rt.dialer.Network(rt.restrict("udp"))
+	udpaddr, err := net.ResolveUDPAddr(network, addr)
 	if err != nil {
 		return nil, err
 	}
 
-	pconn, err := rt.dialer.ListenPacket(ctx, rt.restrict("udp"), udpaddr.String())
+	pconn, err := rt.dialer.ListenPacket(ctx, network, udpaddr.String())
 	if err != nil {
 		return nil, err
 	}

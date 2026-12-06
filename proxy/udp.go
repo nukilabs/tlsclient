@@ -121,3 +121,8 @@ func (d *Dialer) SupportHTTP3() bool {
 	}
 	return host && port
 }
+
+// Network returns the network unchanged, the proxy has no address family restriction.
+func (d *Dialer) Network(network string) string {
+	return network
+}

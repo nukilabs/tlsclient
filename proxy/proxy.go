@@ -17,6 +17,9 @@ type ContextDialer interface {
 	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
 	ListenPacket(ctx context.Context, network, addr string) (net.PacketConn, error)
 	SupportHTTP3() bool
+	// Network returns the network the dialer actually uses for network, so
+	// callers resolving hostnames themselves pick a matching address family.
+	Network(network string) string
 }
 
 func New(proxyURL *url.URL, timeout time.Duration, tlsConf *tls.Config) (ContextDialer, error) {
