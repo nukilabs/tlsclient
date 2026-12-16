@@ -13,8 +13,9 @@ type PeetsApiAllData struct {
 	TLS struct {
 		PeetprintHash string `json:"peetprint_hash"`
 		Extensions    []struct {
-			Name string `json:"name"`
-			Data string `json:"data"`
+			Name         string   `json:"name"`
+			Data         string   `json:"data"`
+			TrustAnchors []string `json:"trust_anchors"`
 		} `json:"extensions"`
 	} `json:"tls"`
 	HTTP2 struct {

@@ -96,8 +96,8 @@ client := tlsclient.New(profiles.Chrome120)  // Older Chrome version
 
 ### Safari Browsers
 ```go
-// Safari 17
-client := tlsclient.New(profiles.Safari17)
+// Safari 26.4
+client := tlsclient.New(profiles.Safari26_4)
 ```
 
 ### Android HttpUrlConnection

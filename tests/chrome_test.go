@@ -2,9 +2,9 @@ package tests
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -23,8 +23,8 @@ func TestChrome131(t *testing.T) {
 	if err := json.NewDecoder(res.Body).Decode(&data); err != nil {
 		t.Fatal(err)
 	}
-	if data.PeetprintHash != "e7eaab546c55bcccf568e89056ffbd70" {
-		t.Errorf("Expected peetprint hash 9cb72b909981b498e833d0f5e5929c70, got %s", data.PeetprintHash)
+	if data.PeetprintHash != "7466733991096b3f4e6c0e79b0083559" {
+		t.Errorf("Expected peetprint hash 7466733991096b3f4e6c0e79b0083559, got %s", data.PeetprintHash)
 	}
 	if data.AkamaiHash != "52d84b11737d980aef856699f885ca86" {
 		t.Errorf("Expected akamai hash 605a1154008045d7e3cb3c6fb062c0ce, got %s", data.AkamaiHash)
@@ -170,25 +170,27 @@ func TestChrome154(t *testing.T) {
 	}
 }
 
-// trustAnchors decodes the identifiers in the trust_anchors (0xca34) extension.
+// trustAnchors returns the identifiers in the trust_anchors (0xca34) extension, in their encoded form.
 func trustAnchors(t *testing.T, data PeetsApiAllData) [][]byte {
 	for _, ext := range data.TLS.Extensions {
 		if !strings.Contains(ext.Name, "51764") {
 			continue
 		}
-		b, err := hex.DecodeString(ext.Data)
-		if err != nil || len(b) < 2 {
-			t.Fatalf("bad trust_anchors data %q", ext.Data)
-		}
-		b = b[2:]
 		var anchors [][]byte
-		for len(b) > 0 {
-			n := int(b[0])
-			if len(b) < 1+n {
-				t.Fatalf("truncated trust_anchors data %q", ext.Data)
+		for _, id := range ext.TrustAnchors {
+			var b []byte
+			for _, part := range strings.Split(id, ".") {
+				n, err := strconv.ParseUint(part, 10, 64)
+				if err != nil {
+					t.Fatalf("bad trust anchor %q", id)
+				}
+				enc := []byte{byte(n & 0x7f)}
+				for n >>= 7; n > 0; n >>= 7 {
+					enc = append([]byte{byte(n&0x7f) | 0x80}, enc...)
+				}
+				b = append(b, enc...)
 			}
-			anchors = append(anchors, b[1:1+n])
-			b = b[1+n:]
+			anchors = append(anchors, b)
 		}
 		return anchors
 	}

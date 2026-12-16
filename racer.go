@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,13 +56,17 @@ type racer struct {
 	dial      quicDialer
 	headStart time.Duration
 	forceH3   bool // every https request goes over HTTP/3, no TCP fallback
+	early     bool // safe requests go out as 0-RTT data on resumed connections
+	earlyHdr  bool // such requests carry the early-data header
+	known     func(rtt time.Duration) []quic.TransportParameter
 
 	mu    sync.Mutex
 	hints map[string]time.Time // addr -> Alt-Svc h3 hint expiry
 	conns map[string]*h3conn   // addr -> QUIC connection state
+	rtts  map[string]time.Duration
 }
 
-func newRacer(transport *http3.Transport, dial quicDialer, headStart time.Duration, forceH3 bool) *racer {
+func newRacer(transport *http3.Transport, dial quicDialer, headStart time.Duration, forceH3, early, earlyHdr bool, known func(time.Duration) []quic.TransportParameter) *racer {
 	if headStart <= 0 {
 		headStart = defaultH3RaceDelay
 	}
@@ -70,6 +75,10 @@ func newRacer(transport *http3.Transport, dial quicDialer, headStart time.Durati
 		dial:      dial,
 		headStart: headStart,
 		forceH3:   forceH3,
+		early:     early,
+		earlyHdr:  earlyHdr,
+		known:     known,
+		rtts:      make(map[string]time.Duration),
 		hints:     make(map[string]time.Time),
 		conns:     make(map[string]*h3conn),
 	}
@@ -80,7 +89,10 @@ func newRacer(transport *http3.Transport, dial quicDialer, headStart time.Durati
 // which those fields are safe to read.
 type h3conn struct {
 	ready   chan struct{}
+	early   chan struct{} // closed once earlyCC is set, or the connection will not take early requests
+	earlyCC *http3.ClientConn
 	cc      *http3.ClientConn
+	conn    *quic.Conn
 	err     error
 	fails   int
 	retryAt time.Time // when a failed origin may be dialed again
@@ -95,43 +107,104 @@ func (c *h3conn) live() bool {
 // errUseTCP when HTTP/3 should not be used and the request — still unsent —
 // should go over TCP instead. A forced request that cannot reach HTTP/3 returns
 // its dial error instead, since it has no TCP fallback.
-func (r *racer) connection(req *http.Request, addr string) (*http3.ClientConn, error) {
+func (r *racer) connection(req *http.Request, addr string) (cc *http3.ClientConn, early bool, err error) {
 	forced := r.forceH3 || forceHTTP3FromContext(req.Context())
 	if !forced && !r.hinted(addr) {
-		return nil, errUseTCP
+		return nil, false, errUseTCP
 	}
 
 	c := r.acquire(addr, forced)
 	if c == nil {
-		return nil, errUseTCP // in backoff
+		return nil, false, errUseTCP // in backoff
 	}
 
-	if err := r.await(req.Context(), c, forced); err != nil {
-		if forced {
-			return nil, err
-		}
-		return nil, errUseTCP // still warming, or the dial failed
+	var timeout <-chan time.Time
+	if !forced {
+		timer := time.NewTimer(r.headStart)
+		defer timer.Stop()
+		timeout = timer.C
 	}
-	return c.cc, nil
+
+	if r.early && early0RTTMethod(req) != "" {
+		if cc := r.awaitEarly(req.Context(), c, timeout); cc != nil {
+			return cc, true, nil
+		}
+	}
+
+	if err := r.await(req.Context(), c, timeout); err != nil {
+		if forced {
+			return nil, false, err
+		}
+		return nil, false, errUseTCP // still warming, or the dial failed
+	}
+	return c.cc, false, nil
+}
+
+func early0RTTMethod(req *http.Request) string {
+	if req.Body != nil && req.Body != http.NoBody {
+		return ""
+	}
+	switch req.Method {
+	case http.MethodGet:
+		return http3.MethodGet0RTT
+	case http.MethodHead:
+		return http3.MethodHead0RTT
+	}
+	return ""
+}
+
+func (r *racer) awaitEarly(ctx context.Context, c *h3conn, timeout <-chan time.Time) *http3.ClientConn {
+	select {
+	case <-c.ready:
+		return nil
+	default:
+	}
+	select {
+	case <-c.early:
+	case <-c.ready:
+		return nil
+	case <-timeout:
+		return nil
+	case <-ctx.Done():
+		return nil
+	}
+	select {
+	case <-c.ready:
+		return nil
+	default:
+		return c.earlyCC
+	}
+}
+
+func (r *racer) retryEarly(ctx context.Context, addr string, cc *http3.ClientConn, tooEarly bool) (*http3.ClientConn, bool) {
+	r.mu.Lock()
+	c, ok := r.conns[addr]
+	r.mu.Unlock()
+	if !ok || c.earlyCC != cc {
+		return nil, false
+	}
+	select {
+	case <-c.ready:
+	case <-ctx.Done():
+		return nil, false
+	}
+	if !c.live() || (c.cc == cc) != tooEarly {
+		return nil, false
+	}
+	return c.cc, true
 }
 
 // await blocks until the connection is ready to use. A forced request waits for
 // the dial to resolve; an opportunistic one waits only the head start before
 // giving up so the request can proceed over TCP.
-func (r *racer) await(ctx context.Context, c *h3conn, forced bool) error {
-	if !forced {
-		timer := time.NewTimer(r.headStart)
-		defer timer.Stop()
+func (r *racer) await(ctx context.Context, c *h3conn, timeout <-chan time.Time) error {
+	select {
+	case <-c.ready:
+	default:
 		select {
 		case <-c.ready:
-		case <-timer.C:
+		case <-timeout:
 			return errUseTCP
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	} else {
-		select {
-		case <-c.ready:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -167,7 +240,7 @@ func (r *racer) acquire(addr string, forced bool) *h3conn {
 	}
 
 	r.pruneLocked()
-	c := &h3conn{ready: make(chan struct{}), fails: fails}
+	c := &h3conn{ready: make(chan struct{}), early: make(chan struct{}), fails: fails}
 	r.conns[addr] = c
 	go r.establish(addr, c)
 	return c
@@ -189,11 +262,18 @@ func (r *racer) establish(addr string, c *h3conn) {
 	ctx, cancel := context.WithTimeout(context.Background(), h3DialTimeout)
 	defer cancel()
 
-	conn, err := r.dial(ctx, addr, tlsConf, r.transport.QUICConfig)
+	conn, err := r.dial(ctx, addr, tlsConf, r.quicConfig(addr))
 	if err != nil {
 		r.markFailed(c, err)
 		return
 	}
+	cc := r.transport.NewClientConn(conn) // before the handshake completes: the setup streams may go out as 0-RTT data
+	select {
+	case <-conn.HandshakeComplete():
+	default:
+		c.earlyCC = cc // DialEarly returned before the handshake: 0-RTT keys are available
+	}
+	close(c.early)
 	select {
 	case <-conn.HandshakeComplete():
 	case <-ctx.Done():
@@ -202,7 +282,57 @@ func (r *racer) establish(addr string, c *h3conn) {
 		return
 	}
 
-	c.cc = r.transport.NewClientConn(conn)
+	if conn.Rejected0RTT() {
+		if conn, err = conn.NextConnection(ctx); err != nil {
+			r.markFailed(c, err)
+			return
+		}
+		cc = r.transport.NewClientConn(conn)
+	}
+
+	c.conn = conn
+	c.cc = cc
+}
+
+func (r *racer) noteRTT(addr string, cc *http3.ClientConn) {
+	if r.known == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c := r.conns[addr]
+	if c == nil {
+		return
+	}
+	select {
+	case <-c.ready:
+	default:
+		return
+	}
+	if c.cc != cc || c.conn == nil {
+		return
+	}
+	if _, ok := r.rtts[addr]; ok || len(r.rtts) < h3MaxEntries {
+		r.rtts[addr] = c.conn.ConnectionStats().SmoothedRTT
+	}
+}
+
+func (r *racer) quicConfig(addr string) *quic.Config {
+	conf := r.transport.QUICConfig
+	if r.known == nil || conf.Fingerprint == nil {
+		return conf
+	}
+	r.mu.Lock()
+	rtt := r.rtts[addr]
+	r.mu.Unlock()
+	if rtt <= 0 {
+		return conf
+	}
+	fp := *conf.Fingerprint
+	fp.TransportParameters = append(slices.Clone(fp.TransportParameters), r.known(rtt)...)
+	conf = conf.Clone()
+	conf.Fingerprint = &fp
+	return conf
 }
 
 // markFailed records a dial failure and schedules the backoff before which the

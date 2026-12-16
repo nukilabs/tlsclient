@@ -103,6 +103,7 @@ func NewRoundTripper(profile profiles.ClientProfile, dialer proxy.ContextDialer,
 			t2.MaxUploadBufferPerConnection = int32(profile.H2.ConnectionFlow)
 			t2.Settings = profile.H2.Settings
 			t2.Priorities = profile.H2.Priorities
+			t2.FirstStreamID = profile.H2.FirstStreamID
 			t2.HeaderPriority = profile.H2.HeaderPriority
 			t2.PseudoHeaderOrder = profile.PseudoHeaderOrder
 			t2.ReadIdleTimeout = profile.H2.ReadIdleTimeout
@@ -125,27 +126,70 @@ func NewRoundTripper(profile profiles.ClientProfile, dialer proxy.ContextDialer,
 	if profile.H3 != nil && !disableHTTP3 && dialer.SupportHTTP3() {
 		settings := make(map[uint64]uint64, len(profile.H3.Settings))
 		order := make([]uint64, 0, len(profile.H3.Settings))
+		datagrams := len(profile.H3.Settings) == 0
 		for _, setting := range profile.H3.Settings {
 			settings[setting.ID] = setting.Val
 			order = append(order, setting.ID)
+			if setting.ID == http3.SettingH3Datagram {
+				datagrams = true
+			}
 		}
 		h3TLSConf := tlsConf.Clone()
-		h3TLSConf.ClientSessionCache = clientSessionCache
+		if profile.H3.ClientHelloSpec != nil && supportsSessionResumption(profile.H3.ClientHelloSpec()) {
+			h3TLSConf.ClientSessionCache = tls.NewLRUClientSessionCache(32)
+		} else {
+			h3TLSConf.ClientSessionCache = nil
+		}
 		h3TLSConf.OmitEmptyPsk = true
 		h3QUICConf := quicConf.Clone()
 		h3QUICConf.MaxIdleTimeout = idleConnTimeout
-		h3QUICConf.EnableDatagrams = true
+		h3QUICConf.EnableDatagrams = datagrams
+		h3QUICConf.ClientHelloSpec = profile.H3.ClientHelloSpec
+		h3QUICConf.Fingerprint = profile.H3.Fingerprint
+		if profile.H3.AddressTokens && h3QUICConf.TokenStore == nil {
+			h3QUICConf.TokenStore = quic.NewLRUTokenStore(32, 1)
+		}
+		h3QUICConf.EnableStreamResetPartialDelivery = profile.H3.StreamResetPartialDelivery
+		if profile.H3.StreamReceiveWindow != 0 {
+			h3QUICConf.InitialStreamReceiveWindow = profile.H3.StreamReceiveWindow
+			h3QUICConf.MaxStreamReceiveWindow = max(h3QUICConf.MaxStreamReceiveWindow, profile.H3.StreamReceiveWindow)
+		}
+		if profile.H3.ConnectionReceiveWindow != 0 {
+			h3QUICConf.InitialConnectionReceiveWindow = profile.H3.ConnectionReceiveWindow
+			h3QUICConf.MaxConnectionReceiveWindow = max(h3QUICConf.MaxConnectionReceiveWindow, profile.H3.ConnectionReceiveWindow)
+		}
+		if profile.H3.MaxIncomingStreams != 0 {
+			h3QUICConf.MaxIncomingStreams = profile.H3.MaxIncomingStreams
+		}
+		if profile.H3.MaxIncomingUniStreams != 0 {
+			h3QUICConf.MaxIncomingUniStreams = profile.H3.MaxIncomingUniStreams
+		}
+		if profile.H3.MaxIdleTimeout != 0 {
+			h3QUICConf.MaxIdleTimeout = profile.H3.MaxIdleTimeout
+		}
+		if profile.H3.PacketSize != 0 {
+			h3QUICConf.InitialPacketSize = profile.H3.PacketSize
+		}
+		h3PseudoHeaderOrder := profile.PseudoHeaderOrder
+		if profile.H3.PseudoHeaderOrder != nil {
+			h3PseudoHeaderOrder = profile.H3.PseudoHeaderOrder
+		}
 		t3 := &http3.Transport{
 			DisableCompression:      true,
 			TLSClientConfig:         h3TLSConf,
 			QUICConfig:              h3QUICConf,
 			AdditionalSettings:      settings,
 			AdditionalSettingsOrder: order,
-			PseudoHeaderOrder:       profile.PseudoHeaderOrder,
+			PseudoHeaderOrder:       h3PseudoHeaderOrder,
+			GreaseFrame:             profile.H3.GreaseFrame,
+			MaxPushID:               profile.H3.MaxPushID,
+			PriorityUpdates:         profile.H3.PriorityUpdates,
+			AnnounceQPACKStreams:    profile.H3.AnnounceQPACKStreams,
+			HuffmanIfShorter:        profile.H3.HuffmanIfShorter,
 			Dial:                    rt.dialQuic,
-			EnableDatagrams:         true,
+			EnableDatagrams:         datagrams,
 		}
-		rt.racer = newRacer(t3, rt.dialQuic, h3RaceDelay, forceHTTP3)
+		rt.racer = newRacer(t3, rt.dialQuic, h3RaceDelay, forceHTTP3, profile.H3.EarlyRequests, profile.H3.EarlyDataHeader, profile.H3.KnownServerParameters)
 	}
 
 	return rt
@@ -203,16 +247,44 @@ func (rt *RoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 // caller should fall back to TCP; any other error is a genuine, committed
 // round-trip failure.
 func (rt *RoundTripper) roundTripHTTP3(req *http.Request, addr string) (*http.Response, error) {
-	cc, err := rt.racer.connection(req, addr)
+	cc, early, err := rt.racer.connection(req, addr)
 	if err != nil {
 		return nil, err
 	}
-	res, err := cc.RoundTrip(req)
+	var res *http.Response
+	if early {
+		earlyReq := *req
+		earlyReq.Method = early0RTTMethod(req)
+		if rt.racer.earlyHdr {
+			earlyReq.Header = req.Header.Clone()
+			earlyReq.Header.Set("early-data", "1")
+			if order := earlyReq.Header[http.HeaderOrderKey]; len(order) > 0 {
+				earlyReq.Header[http.HeaderOrderKey] = append(order, "early-data")
+			}
+		}
+		res, err = cc.RoundTrip(&earlyReq)
+		tooEarly := err == nil && res.StatusCode == http.StatusTooEarly
+		if err != nil || tooEarly {
+			if next, ok := rt.racer.retryEarly(req.Context(), addr, cc, tooEarly); ok { // 0-RTT rejected, or the server wants the request after the handshake
+				if tooEarly {
+					res.Body.Close()
+				}
+				cc = next
+				res, err = cc.RoundTrip(req)
+			}
+		}
+		if err == nil {
+			res.Request = req
+		}
+	} else {
+		res, err = cc.RoundTrip(req)
+	}
 	if err != nil {
 		rt.racer.forget(addr, cc)
 		return nil, err
 	}
 	rt.racer.recordAltSvc(addr, res.Header.Get("Alt-Svc"))
+	rt.racer.noteRTT(addr, cc)
 	return res, nil
 }
 
