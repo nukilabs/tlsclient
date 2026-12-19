@@ -5,9 +5,9 @@ go 1.27
 require (
 	github.com/andybalholm/brotli v1.2.3
 	github.com/klauspost/compress v1.20.1
-	github.com/nukilabs/http v1.4.0
+	github.com/nukilabs/http v1.5.0
 	github.com/nukilabs/masque-go v1.1.0
-	github.com/nukilabs/quic-go v1.4.0
+	github.com/nukilabs/quic-go v1.5.0
 	github.com/nukilabs/socks v1.0.2
 	github.com/nukilabs/utls v1.5.0
 	github.com/yosida95/uritemplate/v3 v3.0.2
